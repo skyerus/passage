@@ -29,6 +29,9 @@ processes[12]="exited"; tick(replacement)
 assert(finished[12]=="success" and cleaned[12])
 old.poll(); assert(not finished[11])
 local valid=dofile(base.."url.lua")
-for _,url in ipairs{"http://192.168.1.20:8084","http://mac.local:8084","http://localhost:8084","http://10.0.0.1","http://172.16.0.1"} do assert(valid(url),url) end
-for _,url in ipairs{"https://mac.local","http://example.com","http://8.8.8.8","http://192.168.300.1","http://mac.local:0","http://user@mac.local","http://mac.local/path"} do assert(not valid(url),url) end
-print("process tests passed: async SIGKILL reaping, repeated cancel, instance transition isolation, bounded LAN URLs")
+for _,url in ipairs{"http://192.168.1.20:8084","http://mac.local:8084","http://localhost:8084","http://10.0.0.1","http://172.16.0.1","http://127.0.0.1:8084","http://192.168.0.1:8084"} do assert(valid(url),url) end
+for _,url in ipairs{
+    "https://mac.local","http://example.com","http://8.8.8.8","http://192.168.300.1","http://mac.local:0","http://user@mac.local","http://mac.local/path",
+    "http://010.0.0.1:8084","http://0172.020.0.1:8084","http://0127.0.0.1:8084","http://192.168.001.20:8084","http://10.00.0.1:8084","http://10.0.0.01:8084","http://10.0.0.00","http://10.0.0.1:08084"
+} do assert(not valid(url),url) end
+print("process tests passed: async SIGKILL reaping, repeated cancel, instance transition isolation, bounded LAN URLs, octal IPv4 rejection")
