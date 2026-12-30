@@ -12,12 +12,14 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import secrets
 import socket
 import sqlite3
 import subprocess
 import sys
 import time
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 
 # The backend may live inside a signed .app, including when invoked directly.
 sys.dont_write_bytecode = True
@@ -26,7 +28,7 @@ import setup
 import device_profiles
 import archive_backup
 from progress_setup import ProgressSetup
-from collector import Store, initialize, item_key
+from collector import Store, health_proof, initialize, item_key
 from device_covers import stored_path
 from covers import CoverLibrary, book_key, epub_cover, MAX_EPUB, MAX_IMAGE
 from db import clean_cover_url
@@ -255,6 +257,22 @@ class Desktop(ProgressSetup, setup.Bridge):
                 or field('working directory') != spec['WorkingDirectory']):
             raise setup.SetupError('The loaded service differs from this app’s saved service. Existing services were left alone; resolve the conflicting job first.')
 
+    @staticmethod
+    def _normalized_origin(url):
+        try:
+            parsed = urlsplit(url.rstrip('/'))
+            port = parsed.port if parsed.port is not None else (80 if parsed.scheme == 'http' else None)
+        except ValueError:
+            return None
+        if (parsed.scheme != 'http' or not parsed.hostname or parsed.username or parsed.password
+                or parsed.path or parsed.query or parsed.fragment or port is None):
+            return None
+        return (parsed.scheme, parsed.hostname.lower(), port)
+
+    @staticmethod
+    def _is_loopback_origin(origin):
+        return origin is not None and origin[1] in ('127.0.0.1', '::1', 'localhost')
+
     def authenticated(self, port, endpoint=None):
         if 'existing_collector' in self.state:
             existing, descriptor = self.existing()
@@ -264,13 +282,38 @@ class Desktop(ProgressSetup, setup.Bridge):
     def authenticate_at(self, base, token_path, legacy=False):
         if not token_path.is_file():
             return False
+        token = token_path.read_text().strip()
+        if not token:
+            return False
+        base = base.rstrip('/')
+        origin = self._normalized_origin(base)
+        if origin is None:
+            return False
+        loopback = self._is_loopback_origin(origin)
+        challenge = secrets.token_hex(16)
         try:
-            health = json.loads(setup.http(base + '/healthz', timeout=2, maximum=4096))
-            if (not legacy and health.get('service') != 'reader-bridge') or health.get('status') != 'ok':
+            health = None
+            if legacy:
+                health = json.loads(setup.http(base + '/healthz', timeout=2, maximum=4096))
+            else:
+                try:
+                    health = json.loads(setup.http(f'{base}/healthz?challenge={challenge}', timeout=2, maximum=4096))
+                except HTTPError as exc:
+                    if exc.code != 404 or not loopback:
+                        return False
+                    health = json.loads(setup.http(base + '/healthz', timeout=2, maximum=4096))
+            if not isinstance(health, dict) or (not legacy and health.get('service') != 'reader-bridge') or health.get('status') != 'ok':
                 return False
-            # Invalid empty batch authenticates but cannot insert or delete data.
+            if 'proof' in health:
+                proof = health.get('proof')
+                return isinstance(proof, str) and hmac.compare_digest(proof, health_proof(token, challenge))
+            # Never dispatch the collector Bearer token to non-loopback endpoints
+            # that failed to prove identity via HMAC challenge-response.
+            if not legacy and not loopback:
+                return False
+            # Invalid empty batch authenticates loopback legacy collectors without inserting or deleting data.
             try:
-                setup.http(base + '/v1/highlights', b'{}', headers={'Authorization': 'Bearer ' + token_path.read_text().strip(), 'Content-Type': 'application/json'}, timeout=2, maximum=4096)
+                setup.http(base + '/v1/highlights', b'{}', headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}, timeout=2, maximum=4096)
             except HTTPError as exc:
                 return exc.code == 400 and json.loads(exc.read(4096)).get('error') == 'invalid highlight batch'
         except (OSError, ValueError, setup.SetupError):

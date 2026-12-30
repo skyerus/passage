@@ -360,6 +360,84 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
         self.assertEqual(collector.initialize(directory)[1], token)
 
+    def test_http_healthz_hmac_proof_for_local_client_only(self):
+        token = "t" * 32
+        httpd = collector.server(self.store, token, "127.0.0.1", 0)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def get(path):
+                conn = http.client.HTTPConnection(*httpd.server_address, timeout=5)
+                conn.request("GET", path)
+                response = conn.getresponse()
+                result = response.status, json.loads(response.read())
+                conn.close()
+                return result
+            self.assertEqual(get("/healthz"), (200, {"status": "ok", "service": "reader-bridge"}))
+            challenge = "a1b2c3d4" * 4
+            status, payload = get(f"/healthz?challenge={challenge}")
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["service"], "reader-bridge")
+            self.assertEqual(payload["status"], "ok")
+            self.assertEqual(payload["proof"], collector.health_proof(token, challenge))
+            # Malformed challenge must never return a proof.
+            status, bad = get("/healthz?challenge=short")
+            self.assertEqual(status, 200)
+            self.assertNotIn("proof", bad)
+            # Remote LAN peer (client IP != server interface IP) must not receive an HMAC oracle proof.
+            orig_is_local = httpd.RequestHandlerClass._is_local_client
+            try:
+                httpd.RequestHandlerClass._is_local_client = lambda handler: False
+                status, remote = get(f"/healthz?challenge={challenge}")
+                self.assertEqual(status, 200)
+                self.assertNotIn("proof", remote)
+            finally:
+                httpd.RequestHandlerClass._is_local_client = orig_is_local
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join()
+
+    def test_http_partial_batch_does_not_head_of_line_block_valid_highlights(self):
+        token = "t" * 32
+        httpd = collector.server(self.store, token, "127.0.0.1", 0)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def post(data):
+                conn = http.client.HTTPConnection(*httpd.server_address, timeout=5)
+                conn.request("POST", "/v1/highlights", json.dumps(data), {"Content-Type": "application/json", "Authorization": "Bearer " + token})
+                response = conn.getresponse()
+                result = response.status, json.loads(response.read())
+                conn.close()
+                return result
+            mixed = {
+                "source": "koreader",
+                "device_id": "kindle",
+                "highlights": [
+                    {"id": "good-1", "book_title": "Book", "author": "Author", "text": "Valid one"},
+                    {"id": "bad-nbsp", "book_title": "Book", "author": "Author", "text": "\u00a0"},
+                    {"id": "bad-title", "book_title": "   ", "author": "Author", "text": "Title is whitespace"},
+                    {"id": "good-2", "book_title": "Book", "author": "Author", "text": "Valid two"},
+                ],
+            }
+            with self.assertLogs("collector", level="WARNING"):
+                status, body = post(mixed)
+            self.assertEqual(status, 200)
+            self.assertEqual(body, {"accepted": ["good-1", "good-2"], "rejected": ["bad-nbsp", "bad-title"], "status": "partial"})
+            self.assertEqual([row[2] for row in self.store.pending()], ["good-1", "good-2"])
+            all_bad = {
+                "source": "koreader",
+                "device_id": "kindle",
+                "highlights": [{"id": "only-bad", "book_title": "Book", "author": "Author", "text": "\u00a0"}],
+            }
+            self.assertEqual(post(all_bad), (400, {"error": "invalid highlight batch", "rejected": ["only-bad"]}))
+            self.assertEqual(post({}), (400, {"error": "invalid highlight batch"}))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join()
+
 
 if __name__ == "__main__":
     unittest.main()

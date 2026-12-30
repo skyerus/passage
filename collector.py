@@ -14,6 +14,7 @@ import subprocess
 import threading
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 from db import clean_cover_url, merge, preserve_creation_date, quote_key, validate_tombstones
 
@@ -23,42 +24,58 @@ MAX_BODY = 1024 * 1024
 LOG = logging.getLogger("collector")
 
 
-def validate(payload):
+def health_proof(token, challenge):
+    return hmac.new(token.encode("utf-8"), ("reader-bridge-healthz:" + challenge).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _validate_string(value, name, maximum, required=True):
+    if not isinstance(value, str) or len(value.encode("utf-8")) > maximum or (required and not value.strip()):
+        raise ValueError("invalid " + name)
+    return value
+
+
+def validate_envelope(payload):
     if not isinstance(payload, dict):
         raise ValueError("body must be an object")
     source = payload.get("source")
     if source not in ("koreader", "crosspoint"):
         raise ValueError("unsupported source")
-    def string(value, name, maximum, required=True):
-        if not isinstance(value, str) or len(value.encode("utf-8")) > maximum or (required and not value.strip()):
-            raise ValueError("invalid " + name)
-        return value
-    device = string(payload.get("device_id"), "device_id", 256)
+    device = _validate_string(payload.get("device_id"), "device_id", 256)
     records = payload.get("highlights")
     if not isinstance(records, list) or not 1 <= len(records) <= 128:
         raise ValueError("highlights must contain 1 to 128 records")
+    return source, device, records
+
+
+def validate_item(item):
+    if not isinstance(item, dict):
+        raise ValueError("highlight must be an object")
+    if "deleted" in item and not isinstance(item["deleted"], bool):
+        raise ValueError("deleted must be a boolean")
+    if item.get("deleted") is True:
+        record = {"id": _validate_string(item.get("id"), "id", 256), "deleted": True}
+        metadata = ("book_title", "author", "text")
+        if any(key in item for key in metadata):
+            if not all(key in item for key in metadata):
+                raise ValueError("deletion metadata requires book_title, author and text")
+            record.update({key: _validate_string(item[key], key, size, key != "author") for key, size in (("book_title", 4096), ("author", 4096), ("text", 65536))})
+    else:
+        record = {key: _validate_string(item.get(key, ""), key, size, key != "author")
+                  for key, size in (("id", 256), ("book_title", 4096), ("author", 4096), ("text", 65536))}
+        for key, size in (("note", 65536), ("created_at", 128), ("location", 4096)):
+            if key in item:
+                record[key] = _validate_string(item[key], key, size, False)
+        if clean_cover_url(item.get("cover_url")) and not record.get("deleted"):
+            record['cover_url'] = clean_cover_url(item['cover_url'])
+    return record
+
+
+def validate(payload):
+    source, device, records = validate_envelope(payload)
     clean = []
     seen = set()
     for item in records:
-        if not isinstance(item, dict):
-            raise ValueError("highlight must be an object")
-        if "deleted" in item and not isinstance(item["deleted"], bool):
-            raise ValueError("deleted must be a boolean")
-        if item.get("deleted") is True:
-            record = {"id": string(item.get("id"), "id", 256), "deleted": True}
-            metadata = ("book_title", "author", "text")
-            if any(key in item for key in metadata):
-                if not all(key in item for key in metadata):
-                    raise ValueError("deletion metadata requires book_title, author and text")
-                record.update({key: string(item[key], key, size, key != "author") for key, size in (("book_title", 4096), ("author", 4096), ("text", 65536))})
-        else:
-            record = {key: string(item.get(key, ""), key, size, key != "author")
-                      for key, size in (("id", 256), ("book_title", 4096), ("author", 4096), ("text", 65536))}
-            for key, size in (("note", 65536), ("created_at", 128), ("location", 4096)):
-                if key in item:
-                    record[key] = string(item[key], key, size, False)
-            if clean_cover_url(item.get("cover_url")) and not record.get("deleted"):
-                record['cover_url'] = clean_cover_url(item['cover_url'])
+        record = validate_item(item)
         if record["id"] in seen:
             raise ValueError("duplicate id within batch")
         seen.add(record["id"])
@@ -94,8 +111,7 @@ class Store:
         finally:
             con.close()
 
-    def accept(self, payload):
-        source, device, records = validate(payload)
+    def _store_records(self, source, device, records):
         with self.connect() as con:
             # Serialize acceptance against other clients so a delete always dominates
             # an upsert, regardless of which request acquired the write lock first.
@@ -130,6 +146,31 @@ class Store:
                 con.execute("INSERT INTO inbox(source,device,id,payload,revision) VALUES(?,?,?,?,?) ON CONFLICT(source,device,id) DO UPDATE SET payload=excluded.payload,revision=excluded.revision", identity + (data, revision))
             self._scrub_deleted(con)
         return [record["id"] for record in records]
+
+    def accept(self, payload):
+        source, device, records = validate(payload)
+        return self._store_records(source, device, records)
+
+    def accept_batch(self, payload):
+        source, device, records = validate_envelope(payload)
+        valid = []
+        rejected = []
+        seen = set()
+        for item in records:
+            item_id = item.get("id") if isinstance(item, dict) else None
+            valid_id = item_id if isinstance(item_id, str) and item_id.strip() and len(item_id.encode("utf-8")) <= 256 else None
+            try:
+                record = validate_item(item)
+            except ValueError as exc:
+                rejected.append({"id": valid_id, "error": str(exc)})
+                continue
+            if record["id"] in seen:
+                rejected.append({"id": None, "error": "duplicate id within batch"})
+                continue
+            seen.add(record["id"])
+            valid.append(record)
+        accepted = self._store_records(source, device, valid) if valid else []
+        return accepted, rejected
 
     def accept_cover(self, title, author, data, content_type):
         extension = image_kind(data)
@@ -305,14 +346,32 @@ def server(store, token, host, port):
             self.end_headers()
             self.wfile.write(body)
 
+        def _is_local_client(self):
+            peer = self.client_address[0]
+            local = self.connection.getsockname()[0]
+            return peer in ("127.0.0.1", "::1") or peer == local
+
         def do_GET(self):
-            self.reply(200 if self.path == "/healthz" else 404, {"status": "ok", "service": "reader-bridge"} if self.path == "/healthz" else {"error": "not found"})
+            parsed = urlsplit(self.path)
+            if parsed.path != "/healthz":
+                return self.reply(404, {"error": "not found"})
+            payload = {"status": "ok", "service": "reader-bridge"}
+            if parsed.query:
+                params = parse_qs(parsed.query, strict_parsing=False)
+                values = params.get("challenge", [])
+                challenge = values[0] if len(values) == 1 else None
+                if (isinstance(challenge, str) and 32 <= len(challenge) <= 64
+                        and all(c in "0123456789abcdefABCDEF" for c in challenge)
+                        and self._is_local_client()):
+                    payload["proof"] = health_proof(token, challenge)
+            self.reply(200, payload)
 
         def do_POST(self):
             if self.path not in ("/v1/highlights", "/v1/tombstones", "/v1/covers"):
                 return self.reply(404, {"error": "not found"})
             if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), ("Bearer " + token).encode()):
                 return self.reply(401, {"error": "unauthorized"})
+            rejected = []
             try:
                 if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
                     raise ValueError("Content-Length required")
@@ -342,12 +401,22 @@ def server(store, token, host, port):
                         raise ValueError('invalid tombstone batch')
                     accepted = store.import_tombstones(payload['tombstones'])
                 else:
-                    accepted = store.accept(payload)
+                    accepted, rejected = store.accept_batch(payload)
             except (ValueError, UnicodeError):
                 return self.reply(400, {"error": "invalid highlight batch"})
             except (sqlite3.Error, OSError):
                 LOG.exception("Local storage failure")
                 return self.reply(503, {"error": "storage unavailable; retry"})
+            if self.path == "/v1/highlights":
+                rejected_ids = [item["id"] for item in rejected if item["id"] is not None]
+                if not accepted:
+                    error_payload = {"error": "invalid highlight batch"}
+                    if rejected_ids:
+                        error_payload["rejected"] = rejected_ids
+                    return self.reply(400, error_payload)
+                if rejected:
+                    LOG.warning("Rejected %d invalid highlight(s) in batch; stored %d", len(rejected), len(accepted))
+                    return self.reply(200, {"accepted": accepted, "rejected": rejected_ids, "status": "partial"})
             self.reply(200, {"accepted": accepted, "status": "stored"})
     return ThreadingHTTPServer((host, port), Handler)
 
